@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# git-rev-run: run a script across git revisions, capture outputs.
+#
+# Usage:
+#   git-rev-run <file> [rev-range]
+#   git-rev-run hello.py HEAD~3..HEAD
+#   git-rev-run report.py v1.0..v2.0 -- --some-flag
+#
+# Output: JSONL to stdout (one JSON object per revision).
+# Diagnostics: stderr.
+#
+# Executor defaults to "uv run" if the file is .py, otherwise runs directly.
+# Override with GIT_REV_RUN_EXECUTOR="python3" or similar.
+
+# ---------------------------------------------------------------------------
+# Constants — shared contracts between producer and consumer
+# ---------------------------------------------------------------------------
+
+readonly FIELD_DELIM=$'\x1f'  # unit separator — won't appear in commit messages
+readonly GIT_LOG_FORMAT="%H${FIELD_DELIM}%h${FIELD_DELIM}%s"
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Boundary: parse raw argv into a delimited string on stdout.
+# No globals. Caller reads the structured output.
+#
+# Output format (FIELD_DELIM-separated):
+#   file <DELIM> rev_range <DELIM> extra_arg1 <DELIM> extra_arg2 ...
+#
+# rev_range is empty string if not provided.
+# ---------------------------------------------------------------------------
+
+parse_args() {
+    [[ $# -ge 1 ]] || die "usage: git-rev-run <file> [rev-range] [-- extra-args...]"
+
+    local file="$1"; shift
+    local rev_range=""
+
+    if [[ $# -gt 0 && "$1" != "--" ]]; then
+        rev_range="$1"; shift
+    fi
+    if [[ $# -gt 0 && "$1" == "--" ]]; then
+        shift
+    fi
+
+    # Emit: file, rev_range, then remaining extra args — all delimited
+    printf '%s' "$file"
+    printf '%s' "$FIELD_DELIM"
+    printf '%s' "$rev_range"
+    for arg in "$@"; do
+        printf '%s%s' "$FIELD_DELIM" "$arg"
+    done
+    printf '\n'
+}
+
+# ---------------------------------------------------------------------------
+# Decision: (file_path, executor_override) → executor string on stdout.
+# All inputs are explicit arguments. No env reads.
+# ---------------------------------------------------------------------------
+
+detect_executor() {
+    local file_path="$1"
+    local executor_override="$2"
+
+    if [[ -n "$executor_override" ]]; then
+        echo "$executor_override"
+    elif [[ "$file_path" == *.py ]]; then
+        echo "uv run"
+    else
+        die "no executor for '$file_path' — set GIT_REV_RUN_EXECUTOR (e.g. GIT_REV_RUN_EXECUTOR='node')"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Actions: each receives ALL inputs as arguments. No global reads.
+# Each does one thing. Errors propagate via exit code. No black holes.
+# ---------------------------------------------------------------------------
+
+select_refs() {
+    # Emits lines of "sha<FIELD_DELIM>short_sha<FIELD_DELIM>subject" to stdout.
+    # Args: file_path [rev_range]
+    local file_path="$1"
+    local rev_range="${2:-}"
+
+    local -a cmd=(git log --reverse "--format=$GIT_LOG_FORMAT" --follow)
+    [[ -n "$rev_range" ]] && cmd+=("$rev_range")
+    cmd+=(-- "$file_path")
+
+    "${cmd[@]}"
+}
+
+extract_at_rev() {
+    # Writes file content at a revision to dest_path.
+    # Args: sha file_path dest_path
+    local sha="$1" file_path="$2" dest_path="$3"
+    git show "${sha}:${file_path}" > "$dest_path"
+}
+
+run_script() {
+    # Executes a script, captures stdout/stderr to dest_dir.
+    # Args: dest_dir script_path executor... [-- extra_args...]
+    # Returns: exit code of the script (via stdout).
+    # Stdout/stderr of the script go to files, not to our stdout.
+    local dest_dir="$1"; shift
+    local script_path="$1"; shift
+
+    local -a executor_parts=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        executor_parts+=("$1"); shift
+    done
+    [[ $# -gt 0 && "$1" == "--" ]] && shift
+    local -a extra_args=("$@")
+
+    local code=0
+    "${executor_parts[@]}" "$script_path" "${extra_args[@]+"${extra_args[@]}"}" \
+        >"${dest_dir}/stdout" 2>"${dest_dir}/stderr" \
+        || code=$?
+
+    echo "$code"
+}
+
+emit_jsonl() {
+    # Emits one JSONL object to stdout.
+    # Args: sha short_sha subject exit_code dest_dir
+    # Uses --rawfile to read captured output — avoids ARG_MAX and subshells.
+    local sha="$1" short_sha="$2" subject="$3" exit_code="$4" dest_dir="$5"
+
+    jq -cn \
+        --arg sha "$sha" \
+        --arg short_sha "$short_sha" \
+        --arg subject "$subject" \
+        --argjson exit_code "$exit_code" \
+        --rawfile stdout "${dest_dir}/stdout" \
+        --rawfile stderr "${dest_dir}/stderr" \
+        '{sha: $sha, short_sha: $short_sha, subject: $subject, stdout: $stdout, stderr: $stderr, exit_code: $exit_code}'
+}
+
+# ---------------------------------------------------------------------------
+# Orchestration: wires actions together. Reads env once at the top,
+# passes everything explicitly to functions.
+# Data flow: parse → detect → select → [extract → run → emit]
+# ---------------------------------------------------------------------------
+
+main() {
+    # --- Boundary: parse argv into data ---
+    local parsed
+    parsed=$(parse_args "$@")
+
+    # Destructure: first field = file, second = rev_range, rest = extra args
+    local file rev_range
+    IFS="$FIELD_DELIM" read -r file rev_range <<< "$parsed"
+
+    local -a extra_args=()
+    local -a all_fields
+    IFS="$FIELD_DELIM" read -ra all_fields <<< "$parsed"
+    if [[ ${#all_fields[@]} -gt 2 ]]; then
+        extra_args=("${all_fields[@]:2}")
+    fi
+
+    # --- Boundary: read env once, pass explicitly ---
+    local executor_override="${GIT_REV_RUN_EXECUTOR:-}"
+
+    local -a executor
+    IFS=' ' read -ra executor <<< "$(detect_executor "$file" "$executor_override")"
+
+    # --- Select refs where the file changed ---
+    local -a refs=()
+    local sha short_sha subject
+    while IFS="$FIELD_DELIM" read -r sha short_sha subject; do
+        [[ -n "$sha" && -n "$short_sha" ]] \
+            || die "malformed git log output: expected 3 delimited fields"
+        refs+=("${sha}${FIELD_DELIM}${short_sha}${FIELD_DELIM}${subject}")
+    done < <(select_refs "$file" "$rev_range")
+
+    [[ ${#refs[@]} -gt 0 ]] \
+        || die "no commits found for '$file'${rev_range:+ in range '$rev_range'}"
+    echo "${#refs[@]} revisions found for '$file'" >&2
+
+    # --- Temp workspace — cleaned up on any exit ---
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+
+    # --- Pipeline: extract → run → emit (one JSONL line per revision) ---
+    local dest script_path exit_code
+    for entry in "${refs[@]}"; do
+        IFS="$FIELD_DELIM" read -r sha short_sha subject <<< "$entry"
+
+        dest="$tmpdir/$short_sha"
+        mkdir -p "$dest"
+        script_path="$dest/$(basename "$file")"
+
+        # Extract
+        if ! extract_at_rev "$sha" "$file" "$script_path"; then
+            echo "WARNING: could not extract '$file' at $short_sha — see git error above" >&2
+            continue
+        fi
+
+        # Run
+        exit_code=$(run_script "$dest" "$script_path" "${executor[@]}" -- "${extra_args[@]+"${extra_args[@]}"}")
+
+        # Emit
+        emit_jsonl "$sha" "$short_sha" "$subject" "$exit_code" "$dest"
+
+        echo "  $short_sha ($subject) → exit $exit_code" >&2
+    done
+}
+
+main "$@"
