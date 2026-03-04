@@ -13,6 +13,18 @@ set -euo pipefail
 #
 # Executor defaults to "uv run" if the file is .py, otherwise runs directly.
 # Override with GIT_REV_RUN_EXECUTOR="python3" or similar.
+#
+# Requires bash 4.4+ (namerefs, safe empty array expansion).
+
+# ---------------------------------------------------------------------------
+# Version guard — namerefs (4.3) + safe empty array expansion (4.4)
+# ---------------------------------------------------------------------------
+
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "error: git-rev-run requires bash 4.4+ (found ${BASH_VERSION})" >&2
+    echo "  macOS ships bash 3.2. Install with: brew install bash" >&2
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Constants — shared contracts between producer and consumer
@@ -28,36 +40,25 @@ readonly GIT_LOG_FORMAT="%H${FIELD_DELIM}%h${FIELD_DELIM}%s"
 die() { echo "error: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-# Boundary: parse raw argv into a delimited string on stdout.
-# No globals. Caller reads the structured output.
-#
-# Output format (FIELD_DELIM-separated):
-#   file <DELIM> rev_range <DELIM> extra_arg1 <DELIM> extra_arg2 ...
-#
-# rev_range is empty string if not provided.
+# Boundary: parse raw argv into caller's variables via namerefs.
+# No stdout encoding/decoding, no delimiter gymnastics.
 # ---------------------------------------------------------------------------
 
 parse_args() {
+    local -n _file=$1 _rev_range=$2 _extra_args=$3
+    shift 3
+
     [[ $# -ge 1 ]] || die "usage: git-rev-run <file> [rev-range] [-- extra-args...]"
 
-    local file="$1"; shift
-    local rev_range=""
+    _file="$1"; shift
+    _rev_range=""
 
     if [[ $# -gt 0 && "$1" != "--" ]]; then
-        rev_range="$1"; shift
+        _rev_range="$1"; shift
     fi
-    if [[ $# -gt 0 && "$1" == "--" ]]; then
-        shift
-    fi
+    [[ $# -gt 0 && "$1" == "--" ]] && shift
 
-    # Emit: file, rev_range, then remaining extra args — all delimited
-    printf '%s' "$file"
-    printf '%s' "$FIELD_DELIM"
-    printf '%s' "$rev_range"
-    for arg in "$@"; do
-        printf '%s%s' "$FIELD_DELIM" "$arg"
-    done
-    printf '\n'
+    _extra_args=("$@")
 }
 
 # ---------------------------------------------------------------------------
@@ -119,7 +120,7 @@ run_script() {
     local -a extra_args=("$@")
 
     local code=0
-    "${executor_parts[@]}" "$script_path" "${extra_args[@]+"${extra_args[@]}"}" \
+    "${executor_parts[@]}" "$script_path" "${extra_args[@]}" \
         >"${dest_dir}/stdout" 2>"${dest_dir}/stderr" \
         || code=$?
 
@@ -149,20 +150,10 @@ emit_jsonl() {
 # ---------------------------------------------------------------------------
 
 main() {
-    # --- Boundary: parse argv into data ---
-    local parsed
-    parsed=$(parse_args "$@")
-
-    # Destructure: first field = file, second = rev_range, rest = extra args
+    # --- Boundary: parse argv into data (via namerefs) ---
     local file rev_range
-    IFS="$FIELD_DELIM" read -r file rev_range <<< "$parsed"
-
     local -a extra_args=()
-    local -a all_fields
-    IFS="$FIELD_DELIM" read -ra all_fields <<< "$parsed"
-    if [[ ${#all_fields[@]} -gt 2 ]]; then
-        extra_args=("${all_fields[@]:2}")
-    fi
+    parse_args file rev_range extra_args "$@"
 
     # --- Boundary: read env once, pass explicitly ---
     local executor_override="${GIT_REV_RUN_EXECUTOR:-}"
@@ -204,7 +195,7 @@ main() {
         fi
 
         # Run
-        exit_code=$(run_script "$dest" "$script_path" "${executor[@]}" -- "${extra_args[@]+"${extra_args[@]}"}")
+        exit_code=$(run_script "$dest" "$script_path" "${executor[@]}" -- "${extra_args[@]}")
 
         # Emit
         emit_jsonl "$sha" "$short_sha" "$subject" "$exit_code" "$dest"
